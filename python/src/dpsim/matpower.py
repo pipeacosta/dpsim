@@ -1481,6 +1481,7 @@ class Reader:
         with_tg=True,
         filter_out_of_service=False,
         map_pq_bus_generators=True,
+        log_level=dpsimpy.LogLevel.info,
     ):
         """
         Read mpc files and create DPsim topology
@@ -1501,6 +1502,7 @@ class Reader:
             filter_out_of_service=filter_out_of_service,
             map_pq_bus_generators=map_pq_bus_generators,
             generator_model=None,
+            log_level=log_level,
         )
         self.create_dpsim_topology()
 
