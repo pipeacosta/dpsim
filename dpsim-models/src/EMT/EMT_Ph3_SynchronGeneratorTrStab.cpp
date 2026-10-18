@@ -45,6 +45,7 @@ EMT::Ph3::SynchronGeneratorTrStab::SynchronGeneratorTrStab(
       mRefDelta(mAttributes->createDynamic<Real>("delta_ref")) {
   setVirtualNodeNumber(0);
   setTerminalNumber(1);
+
   **mIntfVoltage = Matrix::Zero(3, 1);
   **mIntfCurrent = Matrix::Zero(3, 1);
   **mStatorVoltagePrevious = Matrix::Zero(3, 1);

@@ -217,6 +217,16 @@ void SystemTopology::initWithPowerflow(const SystemTopology &systemPF,
             Complex(**pfShunt->mConductance, -(**pfShunt->mSusceptance));
         terminalPower = targetIsEmtShunt ? -consumerPower : consumerPower;
       }
+      if (compPF->name() == "load4") {
+        std::cerr << "[PF2EMT load4] loadPower="
+                  << (pfLoad ? Complex(**pfLoad->mActivePower,
+                                      **pfLoad->mReactivePower)
+                             : Complex(0.0, 0.0))
+                  << " terminalIdx=" << terminalIdx
+                  << " terminalPower=" << terminalPower
+                  << std::endl;
+      }
+
       if (complexComp)
         complexComp->terminals()[targetTerminalIdx]->setPower(terminalPower);
       else
