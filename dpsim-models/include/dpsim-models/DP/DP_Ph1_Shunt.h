@@ -10,6 +10,7 @@
 
 #include <dpsim-models/CompositePowerComp.h>
 #include <dpsim-models/DP/DP_Ph1_Capacitor.h>
+#include <dpsim-models/DP/DP_Ph1_Inductor.h>
 #include <dpsim-models/DP/DP_Ph1_Resistor.h>
 
 namespace CPS {
@@ -25,6 +26,9 @@ public:
 
   /// Capacitor between terminal and ground
   std::shared_ptr<Capacitor> mSubCapacitor;
+  /// Inductor between terminal and ground (negative susceptance, e.g. a
+  /// shunt reactor)
+  std::shared_ptr<Inductor> mSubInductor;
   /// Resistor between terminal and ground
   std::shared_ptr<Resistor> mSubResistor;
 
