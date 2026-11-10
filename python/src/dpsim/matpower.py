@@ -1231,6 +1231,53 @@ class Reader:
 
         self.system = dpsimpy.SystemTopology(self.mpc_freq, system_nodes, system_comp)
 
+    def set_load_impedances_from_powerflow(self):
+        """Re-parametrize dynamic SP/DP loads at their solved PF voltage.
+
+        MATPOWER Pd/Qd are constant-power demands, while the dynamic SP Load
+        and DP RXLoad are constant-impedance models with R = V^2 / P and
+        X = V^2 / Q. map_energy_consumer() uses the bus base voltage for V, so
+        a load at a bus that solved at 1.1 pu draws 1.21 * Pd at t = 0 and the
+        dynamic simulation does not start at the PF operating point.
+
+        Call this after system.init_with_powerflow(system_pf, domain). It
+        reuses each load's P/Q and replaces the nominal voltage with the
+        magnitude of the initial voltage copied from the PF solution, so every
+        load draws exactly its MATPOWER Pd/Qd at t = 0.
+
+        @return: number of re-parametrized loads
+        """
+        if self.domain not in [Domain.SP, Domain.DP]:
+            raise NotImplementedError(
+                "set_load_impedances_from_powerflow() supports SP and DP only "
+                "(got {}).".format(self.domain.name)
+            )
+
+        load_types = tuple(
+            getattr(self.dpsimpy_components, name)
+            for name in ("Load", "RXLoad")
+            if hasattr(self.dpsimpy_components, name)
+        )
+
+        count = 0
+        for comp_name, comp_entry in self.dpsimpy_comp_dict.items():
+            comp = comp_entry[0]
+            if not isinstance(comp, load_types):
+                continue
+
+            node = comp_entry[1][0]
+            v_pf = abs(complex(node.initial_single_voltage()))
+            if v_pf <= 0.0:
+                raise RuntimeError(
+                    "Load {} at node {} has no PF initial voltage. Call "
+                    "init_with_powerflow() first.".format(comp_name, node.name())
+                )
+
+            comp.set_parameters(comp.attr("P").get(), comp.attr("Q").get(), v_pf)
+            count += 1
+
+        return count
+
     def create_cosim_topologies(self, cosim_params):
         topologies = []
         for topologie_idx in range(cosim_params["number_topologies"]):
