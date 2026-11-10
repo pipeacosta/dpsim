@@ -1084,31 +1084,36 @@ class Reader:
         load_baseV = self.mpc_bus_data.at[index, "baseKV"] * kv_v
         bus_node = self.dpsimpy_busses_dict[self.get_node_name(bus_index)]
 
-        # IMPORTANT: never map negative Pd to an EMT RXLoad. RXLoad converts the
-        # specified active power into an equivalent resistance. For Pd < 0 this
+        # IMPORTANT: never map negative Pd to an EMT or DP RXLoad. RXLoad converts
+        # the specified active power into an equivalent resistance. For Pd < 0 this
         # becomes a negative resistance and introduces an active unstable element
-        # into the EMT network.
+        # into the network.
         #
-        # Preserve the MATPOWER injection instead with a three-phase current source.
+        # Preserve the MATPOWER injection instead with a current source.
         # No explicit current setpoint is assigned here: the source keeps the same
         # component name as the PF Load, so initWithPowerflow() can transfer the
         # solved PF terminal power and the CurrentSource can initialize its current
         # from that operating point. Qd is therefore preserved as part of the same
         # complex-power operating point.
-        if self.domain == Domain.EMT and load_p < 0.0:
+        if self.domain in [Domain.EMT, Domain.DP] and load_p < 0.0:
             if not hasattr(self.dpsimpy_components, "CurrentSource"):
                 raise RuntimeError(
                     "Negative MATPOWER Pd encountered at bus {} ({} MW), but "
-                    "the EMT CurrentSource model is unavailable. Refusing to map "
+                    "the {} CurrentSource model is unavailable. Refusing to map "
                     "the injection to RXLoad because that would create a negative "
-                    "resistance.".format(bus_index, load_p * w_mw)
+                    "resistance.".format(bus_index, load_p * w_mw, self.domain.name)
                 )
 
             source = self.dpsimpy_components.CurrentSource(load_name, self.log_level)
             self.dpsimpy_comp_dict[load_name] = [source]
-            self.dpsimpy_comp_dict[load_name].append(
-                [self.dpsimpy_components.SimNode.gnd, bus_node]
-            )
+            if self.domain == Domain.DP:
+                self.dpsimpy_comp_dict[load_name].append(
+                    [bus_node, self.dpsimpy_components.SimNode.gnd]
+                )
+            else:
+                self.dpsimpy_comp_dict[load_name].append(
+                    [self.dpsimpy_components.SimNode.gnd, bus_node]
+                )
             return
 
         # Normal load mapping. Positive Pd remains unchanged from the original
@@ -1189,7 +1194,12 @@ class Reader:
         self.dpsimpy_comp_dict[extnet_name] = [
             self.dpsimpy_components.NetworkInjection(extnet_name, self.log_level)
         ]
-        self.dpsimpy_comp_dict[extnet_name][0].set_parameters(extnet_v)
+        if self.domain in [Domain.SP, Domain.DP]:
+            self.dpsimpy_comp_dict[extnet_name][0].set_parameters(
+                complex(extnet_v), 0.0
+            )
+        else:
+            self.dpsimpy_comp_dict[extnet_name][0].set_parameters(extnet_v)
         if self.domain == Domain.PF:
             self.dpsimpy_comp_dict[extnet_name][0].set_base_voltage(extnet_baseV)
             self.dpsimpy_comp_dict[extnet_name][0].modify_power_flow_bus_type(
