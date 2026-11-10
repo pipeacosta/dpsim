@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: MPL-2.0
  */
 
+#include <stdexcept>
+
 #include <dpsim-models/DP/DP_Ph1_PiLine.h>
 #include <dpsim-models/MNAStampUtils.h>
 
@@ -16,7 +18,12 @@ DP::Ph1::PiLine::PiLine(String uid, String name, Bool useSubcomponents,
     : Base::Ph1::PiLine(mAttributes),
       CompositePowerComp<Complex>(uid, name, true, true, logLevel),
       mUseSubcomponents(useSubcomponents) {
-  setVirtualNodeNumber(1);
+  // With subcomponents, do not create a virtual node unconditionally.
+  // createSubComponents() decides whether one is actually required:
+  //   R > 0 && L > 0 -> one virtual node
+  //   otherwise       -> direct single series element, no virtual node
+  // The direct stamp (useSubcomponents = false) always uses one.
+  setVirtualNodeNumber(mUseSubcomponents ? 0 : 1);
   setTerminalNumber(2);
 
   SPDLOG_LOGGER_INFO(mSLog, "Create {} {}", this->type(), name);
@@ -39,27 +46,61 @@ void DP::Ph1::PiLine::createSubComponents() {
     return;
   mSubCompCreated = true;
 
+  const bool hasSeriesResistance = **mSeriesRes > 0.;
+  const bool hasSeriesInductance = **mSeriesInd > 0.;
+
+  if (!hasSeriesResistance && !hasSeriesInductance) {
+    throw std::invalid_argument(
+        "PiLine cannot create MNA series branch with R=0 and L=0");
+  }
+
   // By default there is always a small conductance to ground to
   // avoid problems with floating nodes.
   Real defaultParallelCond = 1e-6;
   **mParallelCond =
       (**mParallelCond > 0) ? **mParallelCond : defaultParallelCond;
 
-  mSubSeriesResistor =
-      std::make_shared<DP::Ph1::Resistor>(**mName + "_res", mLogLevel);
-  mSubSeriesResistor->setParameters(**mSeriesRes);
-  mSubSeriesResistor->connect({mTerminals[0]->node(), mVirtualNodes[0]});
-  addMNASubComponent(mSubSeriesResistor,
-                     MNA_SUBCOMP_TASK_ORDER::TASK_BEFORE_PARENT,
-                     MNA_SUBCOMP_TASK_ORDER::TASK_BEFORE_PARENT, false);
+  if (hasSeriesResistance && hasSeriesInductance) {
+    setVirtualNodeNumber(1);
 
-  mSubSeriesInductor =
-      std::make_shared<DP::Ph1::Inductor>(**mName + "_ind", mLogLevel);
-  mSubSeriesInductor->setParameters(**mSeriesInd);
-  mSubSeriesInductor->connect({mVirtualNodes[0], mTerminals[1]->node()});
-  addMNASubComponent(mSubSeriesInductor,
-                     MNA_SUBCOMP_TASK_ORDER::TASK_BEFORE_PARENT,
-                     MNA_SUBCOMP_TASK_ORDER::TASK_BEFORE_PARENT, true);
+    mSubSeriesResistor =
+        std::make_shared<DP::Ph1::Resistor>(**mName + "_res", mLogLevel);
+    mSubSeriesResistor->setParameters(**mSeriesRes);
+    mSubSeriesResistor->connect({mTerminals[0]->node(), mVirtualNodes[0]});
+    addMNASubComponent(mSubSeriesResistor,
+                       MNA_SUBCOMP_TASK_ORDER::TASK_BEFORE_PARENT,
+                       MNA_SUBCOMP_TASK_ORDER::TASK_BEFORE_PARENT, false);
+
+    mSubSeriesInductor =
+        std::make_shared<DP::Ph1::Inductor>(**mName + "_ind", mLogLevel);
+    mSubSeriesInductor->setParameters(**mSeriesInd);
+    mSubSeriesInductor->connect({mVirtualNodes[0], mTerminals[1]->node()});
+    addMNASubComponent(mSubSeriesInductor,
+                       MNA_SUBCOMP_TASK_ORDER::TASK_BEFORE_PARENT,
+                       MNA_SUBCOMP_TASK_ORDER::TASK_BEFORE_PARENT, true);
+  } else if (hasSeriesInductance) {
+    // Purely inductive series branch (R = 0).
+    // No virtual node and no zero-ohm resistor.
+    mSubSeriesInductor =
+        std::make_shared<DP::Ph1::Inductor>(**mName + "_ind", mLogLevel);
+    mSubSeriesInductor->setParameters(**mSeriesInd);
+    mSubSeriesInductor->connect(
+        {mTerminals[0]->node(), mTerminals[1]->node()});
+    addMNASubComponent(mSubSeriesInductor,
+                       MNA_SUBCOMP_TASK_ORDER::TASK_BEFORE_PARENT,
+                       MNA_SUBCOMP_TASK_ORDER::TASK_BEFORE_PARENT, true);
+  } else {
+    // Purely resistive series branch (L = 0).
+    // No virtual node and no zero-henry inductor.
+    mSubSeriesResistor =
+        std::make_shared<DP::Ph1::Resistor>(**mName + "_res", mLogLevel);
+    mSubSeriesResistor->setParameters(**mSeriesRes);
+    mSubSeriesResistor->connect(
+        {mTerminals[0]->node(), mTerminals[1]->node()});
+    addMNASubComponent(mSubSeriesResistor,
+                       MNA_SUBCOMP_TASK_ORDER::TASK_BEFORE_PARENT,
+                       MNA_SUBCOMP_TASK_ORDER::TASK_BEFORE_PARENT, false);
+  }
 
   mSubParallelResistor0 =
       std::make_shared<DP::Ph1::Resistor>(**mName + "_con0", mLogLevel);
@@ -108,13 +149,21 @@ void DP::Ph1::PiLine::initializeParentFromNodesAndTerminals(Real frequency) {
   mDirectShuntCapacitance = std::max(0., **mParallelCap) / 2.;
 
   // Static calculation
-  Real omega = 2. * PI * frequency;
-  Complex impedance = {**mSeriesRes, omega * **mSeriesInd};
+  const Real omega = 2. * PI * frequency;
+  const Complex impedance = {**mSeriesRes, omega * **mSeriesInd};
+
+  if (std::abs(impedance) == 0.) {
+    throw std::runtime_error(
+        "PiLine initialization encountered zero series impedance");
+  }
+
   (**mIntfVoltage)(0, 0) = initialSingleVoltage(1) - initialSingleVoltage(0);
   (**mIntfCurrent)(0, 0) = (**mIntfVoltage)(0, 0) / impedance;
 
-  // Initialization of virtual node
-  if (mUseSubcomponents)
+  // Initialization of virtual node, only for the R+L representation with
+  // subcomponents
+  const Bool hasSeriesVirtualNode = mUseSubcomponents && hasVirtualNodes();
+  if (hasSeriesVirtualNode)
     mVirtualNodes[0]->setInitialVoltage(initialSingleVoltage(0) +
                                         (**mIntfCurrent)(0, 0) * **mSeriesRes);
 
@@ -131,7 +180,7 @@ void DP::Ph1::PiLine::initializeParentFromNodesAndTerminals(Real frequency) {
       Logger::phasorToString((**mIntfCurrent)(0, 0)),
       Logger::phasorToString(initialSingleVoltage(0)),
       Logger::phasorToString(initialSingleVoltage(1)),
-      Logger::phasorToString(mUseSubcomponents
+      Logger::phasorToString(hasSeriesVirtualNode
                                  ? mVirtualNodes[0]->initialSingleVoltage()
                                  : Complex(0., 0.)));
 }
@@ -316,8 +365,17 @@ void DP::Ph1::PiLine::mnaCompUpdateVoltage(const Matrix &leftVector) {
 
 void DP::Ph1::PiLine::mnaCompUpdateCurrent(const Matrix &leftVector) {
   if (mUseSubcomponents) {
-    (**mIntfCurrent)(0, 0) = mSubSeriesInductor->intfCurrent()(0, 0);
-    return;
+    if (mSubSeriesInductor) {
+      (**mIntfCurrent)(0, 0) = mSubSeriesInductor->intfCurrent()(0, 0);
+      return;
+    }
+
+    if (mSubSeriesResistor) {
+      (**mIntfCurrent)(0, 0) = mSubSeriesResistor->intfCurrent()(0, 0);
+      return;
+    }
+
+    throw std::runtime_error("PiLine has no valid series subcomponent");
   }
   for (UInt freq = 0; freq < mNumFreqs; ++freq) {
     const Complex internalVoltage = Math::complexFromVectorElement(
@@ -358,12 +416,16 @@ MNAInterface::List DP::Ph1::PiLine::mnaTearGroundComponents() {
   if (!mUseSubcomponents)
     return gndComponents;
 
-  gndComponents.push_back(mSubParallelResistor0);
-  gndComponents.push_back(mSubParallelResistor1);
+  if (mSubParallelResistor0)
+    gndComponents.push_back(mSubParallelResistor0);
+  if (mSubParallelResistor1)
+    gndComponents.push_back(mSubParallelResistor1);
 
   if (**mParallelCap > 0) {
-    gndComponents.push_back(mSubParallelCapacitor0);
-    gndComponents.push_back(mSubParallelCapacitor1);
+    if (mSubParallelCapacitor0)
+      gndComponents.push_back(mSubParallelCapacitor0);
+    if (mSubParallelCapacitor1)
+      gndComponents.push_back(mSubParallelCapacitor1);
   }
 
   return gndComponents;
@@ -372,23 +434,30 @@ MNAInterface::List DP::Ph1::PiLine::mnaTearGroundComponents() {
 void DP::Ph1::PiLine::mnaTearInitialize(Real omega, Real timeStep) {
   if (!mUseSubcomponents)
     return;
-  mSubSeriesResistor->mnaTearSetIdx(mTearIdx);
-  mSubSeriesResistor->mnaTearInitialize(omega, timeStep);
-  mSubSeriesInductor->mnaTearSetIdx(mTearIdx);
-  mSubSeriesInductor->mnaTearInitialize(omega, timeStep);
+  if (mSubSeriesResistor) {
+    mSubSeriesResistor->mnaTearSetIdx(mTearIdx);
+    mSubSeriesResistor->mnaTearInitialize(omega, timeStep);
+  }
+  if (mSubSeriesInductor) {
+    mSubSeriesInductor->mnaTearSetIdx(mTearIdx);
+    mSubSeriesInductor->mnaTearInitialize(omega, timeStep);
+  }
 }
 
 void DP::Ph1::PiLine::mnaTearApplyMatrixStamp(SparseMatrixRow &tearMatrix) {
   if (!mUseSubcomponents)
     return;
-  mSubSeriesResistor->mnaTearApplyMatrixStamp(tearMatrix);
-  mSubSeriesInductor->mnaTearApplyMatrixStamp(tearMatrix);
+  if (mSubSeriesResistor)
+    mSubSeriesResistor->mnaTearApplyMatrixStamp(tearMatrix);
+  if (mSubSeriesInductor)
+    mSubSeriesInductor->mnaTearApplyMatrixStamp(tearMatrix);
 }
 
 void DP::Ph1::PiLine::mnaTearApplyVoltageStamp(Matrix &voltageVector) {
   if (!mUseSubcomponents)
     return;
-  mSubSeriesInductor->mnaTearApplyVoltageStamp(voltageVector);
+  if (mSubSeriesInductor)
+    mSubSeriesInductor->mnaTearApplyVoltageStamp(voltageVector);
 }
 
 void DP::Ph1::PiLine::mnaTearPostStep(Complex voltage, Complex current) {
@@ -398,7 +467,12 @@ void DP::Ph1::PiLine::mnaTearPostStep(Complex voltage, Complex current) {
     (**mIntfCurrent)(0, 0) = current;
     return;
   }
-  mSubSeriesInductor->mnaTearPostStep(voltage - current * **mSeriesRes,
-                                      current);
-  (**mIntfCurrent)(0, 0) = mSubSeriesInductor->intfCurrent()(0, 0);
+  if (mSubSeriesInductor) {
+    mSubSeriesInductor->mnaTearPostStep(voltage - current * **mSeriesRes,
+                                        current);
+    (**mIntfCurrent)(0, 0) = mSubSeriesInductor->intfCurrent()(0, 0);
+  } else if (mSubSeriesResistor) {
+    mSubSeriesResistor->mnaTearPostStep(voltage, current);
+    (**mIntfCurrent)(0, 0) = current;
+  }
 }
