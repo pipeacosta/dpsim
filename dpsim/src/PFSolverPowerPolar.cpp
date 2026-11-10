@@ -7,12 +7,75 @@
  *********************************************************************************/
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <tuple>
+#include <vector>
 
 #include <dpsim/PFSolverPowerPolar.h>
 
 using namespace DPsim;
 using namespace CPS;
+
+namespace {
+
+/// Distribute the total generator power solved at one bus over all
+/// synchronous generators connected to it, following MATPOWER's pfsoln.m:
+///  - Q: every generator is put at the same fraction of its [Qmin, Qmax]
+///    range. If any limit is infinite or the summed range is zero, Q is split
+///    equally.
+///  - P (only for VD buses): all generators except the first keep their
+///    active-power set point; the first one takes the remaining slack power.
+///
+/// Previously the whole bus power was written to the first generator only,
+/// while the others kept their pre-solve set points. Dynamic initialization
+/// (SystemTopology::initWithPowerflow) then counted that power twice.
+void distributeBusGeneratorPower(
+    const std::vector<std::shared_ptr<SP::Ph1::SynchronGenerator>> &gens,
+    Complex totalPower, Bool updateActivePower) {
+  if (gens.empty())
+    return;
+
+  const size_t n = gens.size();
+
+  std::vector<Real> activePower(n);
+  for (size_t i = 0; i < n; ++i)
+    activePower[i] = **gens[i]->mSetPointActivePower;
+  if (updateActivePower) {
+    Real others = 0.;
+    for (size_t i = 1; i < n; ++i)
+      others += activePower[i];
+    activePower[0] = totalPower.real() - others;
+  }
+
+  Bool finiteLimits = true;
+  Real qMinSum = 0., qRangeSum = 0.;
+  for (auto &gen : gens) {
+    const Real qMax = **gen->mReactivePowerMax;
+    const Real qMin = **gen->mReactivePowerMin;
+    if (!std::isfinite(qMax) || !std::isfinite(qMin)) {
+      finiteLimits = false;
+      break;
+    }
+    qMinSum += qMin;
+    qRangeSum += qMax - qMin;
+  }
+  const Bool proportional =
+      finiteLimits && qRangeSum > std::numeric_limits<Real>::epsilon();
+
+  for (size_t i = 0; i < n; ++i) {
+    Real reactivePower = totalPower.imag() / static_cast<Real>(n);
+    if (proportional) {
+      const Real qMax = **gens[i]->mReactivePowerMax;
+      const Real qMin = **gens[i]->mReactivePowerMin;
+      reactivePower =
+          qMin + (totalPower.imag() - qMinSum) * (qMax - qMin) / qRangeSum;
+    }
+    gens[i]->updatePowerInjection(Complex(activePower[i], reactivePower));
+  }
+}
+
+} // namespace
 
 PFSolverPowerPolar::PFSolverPowerPolar(CPS::String name,
                                        const CPS::SystemTopology &system,
@@ -465,21 +528,26 @@ void PFSolverPowerPolar::calculatePAndQAtSlackBus() {
       }
     }
 
-    // Update connected VD source/generator with actual generated power
+    // Update connected VD source/generator(s) with actual generated power.
+    // A network injection takes the whole slack power; otherwise it is
+    // distributed over all synchronous generators at this bus.
+    std::shared_ptr<CPS::SP::Ph1::NetworkInjection> extnetPtr;
+    std::vector<std::shared_ptr<CPS::SP::Ph1::SynchronGenerator>> busGens;
     for (auto comp : mSystem.mComponentsAtNode[topoNode]) {
-      if (auto extnetPtr =
+      if (auto ptr =
               std::dynamic_pointer_cast<CPS::SP::Ph1::NetworkInjection>(comp)) {
-        extnetPtr->updatePowerInjection(Sgen * mBaseApparentPower);
-        break;
-      }
-
-      if (auto sgPtr =
-              std::dynamic_pointer_cast<CPS::SP::Ph1::SynchronGenerator>(
-                  comp)) {
-        sgPtr->updatePowerInjection(Sgen * mBaseApparentPower);
-        break;
+        if (!extnetPtr)
+          extnetPtr = ptr;
+      } else if (auto sgPtr =
+                     std::dynamic_pointer_cast<CPS::SP::Ph1::SynchronGenerator>(
+                         comp)) {
+        busGens.push_back(sgPtr);
       }
     }
+    if (extnetPtr)
+      extnetPtr->updatePowerInjection(Sgen * mBaseApparentPower);
+    else
+      distributeBusGeneratorPower(busGens, Sgen * mBaseApparentPower, true);
 
     // Exclude local shunt, matching calculatePAndQInjectionPQBuses's convention.
     CPS::Real V = sol_V.coeff(node_idx);
@@ -513,15 +581,14 @@ void PFSolverPowerPolar::calculateQAtPVBuses() {
       }
     }
 
-    // Update PV generator with actual generator Q
-    for (auto comp : mSystem.mComponentsAtNode[topoNode]) {
+    // Update all PV generators at this bus with their share of the actual
+    // generator Q (active-power set points stay unchanged).
+    std::vector<std::shared_ptr<CPS::SP::Ph1::SynchronGenerator>> busGens;
+    for (auto comp : mSystem.mComponentsAtNode[topoNode])
       if (auto sgPtr =
-              std::dynamic_pointer_cast<CPS::SP::Ph1::SynchronGenerator>(
-                  comp)) {
-        sgPtr->updateReactivePowerInjection(Sgen * mBaseApparentPower);
-        break;
-      }
-    }
+              std::dynamic_pointer_cast<CPS::SP::Ph1::SynchronGenerator>(comp))
+        busGens.push_back(sgPtr);
+    distributeBusGeneratorPower(busGens, Sgen * mBaseApparentPower, false);
 
     // Exclude local shunt, matching calculatePAndQInjectionPQBuses's convention.
     CPS::Real V = sol_V.coeff(node_idx);
