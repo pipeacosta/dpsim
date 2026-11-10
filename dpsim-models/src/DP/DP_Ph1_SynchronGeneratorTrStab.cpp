@@ -31,7 +31,8 @@ SimPowerComp<Complex>::Ptr
 DP::Ph1::SynchronGeneratorTrStab::clone(String name) {
   auto copy = SynchronGeneratorTrStab::make(name, mLogLevel);
   copy->setStandardParametersPU(mNomPower, mNomVolt, mNomFreq, mXpd / mBase_Z,
-                                **mInertia, **mRs, mKd);
+                                **mInertia, **mRs / mBase_Z,
+                                mKd * mNomOmega / mNomPower);
   return copy;
 }
 
@@ -125,7 +126,9 @@ void DP::Ph1::SynchronGeneratorTrStab::setStandardParametersPU(
   mXpd = Xpd * mBase_Z;
   mLpd = Xpd * mBase_L;
 
-  **mRs = Rs;
+  // mImpedance is formed in SI units below, so the pu resistance must be
+  // converted to ohms just like the transient reactance.
+  **mRs = Rs * mBase_Z;
   //The units of D are per unit power divided by per unit speed deviation.
   // D is transformed to an absolute value to obtain Kd, which will be used in the swing equation
   mKd = D * mNomPower / mNomOmega;
@@ -169,14 +172,14 @@ void DP::Ph1::SynchronGeneratorTrStab::createSubComponents() {
   // system matrix uses the same node index as the parent's VN1.
   mSubVoltageSource->setVirtualNodeAt(mVirtualNodes[1], 0);
   addMNASubComponent(mSubVoltageSource,
-                     MNA_SUBCOMP_TASK_ORDER::TASK_BEFORE_PARENT,
+                     MNA_SUBCOMP_TASK_ORDER::TASK_AFTER_PARENT,
                      MNA_SUBCOMP_TASK_ORDER::TASK_BEFORE_PARENT, true);
 
   // Create the inner inductor representing X'd.
   mSubInductor = DP::Ph1::Inductor::make(**mName + "_ind", mLogLevel);
   mSubInductor->setParameters(mLpd);
   mSubInductor->connect({mVirtualNodes[0], terminal(0)->node()});
-  addMNASubComponent(mSubInductor, MNA_SUBCOMP_TASK_ORDER::TASK_BEFORE_PARENT,
+  addMNASubComponent(mSubInductor, MNA_SUBCOMP_TASK_ORDER::TASK_AFTER_PARENT,
                      MNA_SUBCOMP_TASK_ORDER::TASK_BEFORE_PARENT, true);
 }
 
@@ -190,8 +193,8 @@ void DP::Ph1::SynchronGeneratorTrStab::initializeParentFromNodesAndTerminals(
   mInitElecPower = (mInitElecPower == Complex(0, 0))
                        ? -terminal(0)->singlePower()
                        : mInitElecPower;
-  mInitMechPower = (mInitElecPower == Complex(0, 0)) ? mInitElecPower.real()
-                                                     : mInitMechPower;
+  if (mInitMechPower == 0 && mInitElecPower != Complex(0, 0))
+    mInitMechPower = mInitElecPower.real();
 
   //I_intf is the current which is flowing into the Component, while mInitElecPower is flowing out of it
   (**mIntfCurrent)(0, 0) = std::conj(-mInitElecPower / (**mIntfVoltage)(0, 0));
