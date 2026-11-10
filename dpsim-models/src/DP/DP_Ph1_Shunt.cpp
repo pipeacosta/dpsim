@@ -69,6 +69,21 @@ void DP::Ph1::Shunt::initializeParentFromNodesAndTerminals(Real frequency) {
     }
   }
 
+  // Negative susceptance (inductive shunt, e.g. a shunt reactor). Without
+  // this branch the reactor was silently dropped from the DP network, which
+  // removed its reactive power consumption and raised the bus voltages.
+  // Mirrors EMT::Ph3::Shunt: B = -1 / (omega * L)  ->  L = -1 / (omega * B).
+  if (**mSusceptance < 0) {
+    mSubInductor =
+        std::make_shared<DP::Ph1::Inductor>(**mName + "_ind", mLogLevel);
+    mSubInductor->setParameters(-1. / (omega * **mSusceptance));
+    mSubInductor->connect(SimNode::List{SimNode::GND, mTerminals[0]->node()});
+    mSubInductor->initialize(mFrequencies);
+    mSubInductor->initializeFromNodesAndTerminals(frequency);
+    addMNASubComponent(mSubInductor, MNA_SUBCOMP_TASK_ORDER::TASK_BEFORE_PARENT,
+                       MNA_SUBCOMP_TASK_ORDER::TASK_BEFORE_PARENT, true);
+  }
+
   SPDLOG_LOGGER_INFO(mSLog,
                      "\n--- Initialization from powerflow ---"
                      "\nVoltage across: {:s}"
@@ -204,4 +219,6 @@ void DP::Ph1::Shunt::mnaCompUpdateCurrent(const Matrix &leftVector) {
     (**mIntfCurrent)(0, 0) += mSubResistor->intfCurrent()(0, 0);
   if (**mSusceptance > 0)
     (**mIntfCurrent)(0, 0) += mSubCapacitor->intfCurrent()(0, 0);
+  if (**mSusceptance < 0)
+    (**mIntfCurrent)(0, 0) += mSubInductor->intfCurrent()(0, 0);
 }
