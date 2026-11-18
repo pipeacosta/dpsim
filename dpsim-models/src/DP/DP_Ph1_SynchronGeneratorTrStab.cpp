@@ -170,6 +170,15 @@ void DP::Ph1::SynchronGeneratorTrStab::createSubComponents() {
     return;
   mSubCompCreated = true;
 
+  // With a stator resistance the internal branch is Ep -- Rs -- X'd --
+  // terminal, which needs a third virtual node between Rs and X'd. Without
+  // it, mEp would be initialized with an Rs voltage drop that the network
+  // does not contain, and the machine would leave the power-flow operating
+  // point.
+  const Bool hasStatorResistance = **mRs > 0.;
+  if (hasStatorResistance)
+    setVirtualNodeNumber(3);
+
   // Create the inner voltage source (Ep).  Parameters (mEp) depend on the
   // power-flow solution and are not yet known here; they are applied in
   // initializeFromNodesAndTerminals after the static calculation.
@@ -182,10 +191,20 @@ void DP::Ph1::SynchronGeneratorTrStab::createSubComponents() {
                      MNA_SUBCOMP_TASK_ORDER::TASK_AFTER_PARENT,
                      MNA_SUBCOMP_TASK_ORDER::TASK_BEFORE_PARENT, true);
 
+  auto inductorNode = mVirtualNodes[0];
+  if (hasStatorResistance) {
+    mSubResistor = DP::Ph1::Resistor::make(**mName + "_res", mLogLevel);
+    mSubResistor->setParameters(**mRs);
+    mSubResistor->connect({mVirtualNodes[0], mVirtualNodes[2]});
+    addMNASubComponent(mSubResistor, MNA_SUBCOMP_TASK_ORDER::TASK_AFTER_PARENT,
+                       MNA_SUBCOMP_TASK_ORDER::TASK_BEFORE_PARENT, false);
+    inductorNode = mVirtualNodes[2];
+  }
+
   // Create the inner inductor representing X'd.
   mSubInductor = DP::Ph1::Inductor::make(**mName + "_ind", mLogLevel);
   mSubInductor->setParameters(mLpd);
-  mSubInductor->connect({mVirtualNodes[0], terminal(0)->node()});
+  mSubInductor->connect({inductorNode, terminal(0)->node()});
   addMNASubComponent(mSubInductor, MNA_SUBCOMP_TASK_ORDER::TASK_AFTER_PARENT,
                      MNA_SUBCOMP_TASK_ORDER::TASK_BEFORE_PARENT, true);
 }
@@ -226,6 +245,10 @@ void DP::Ph1::SynchronGeneratorTrStab::initializeParentFromNodesAndTerminals(
 
   // Initialize node between X'd and Ep
   mVirtualNodes[0]->setInitialVoltage(**mEp);
+  // Initialize node between Rs and X'd
+  if (mSubResistor)
+    mVirtualNodes[2]->setInitialVoltage(**mEp +
+                                        **mRs * (**mIntfCurrent)(0, 0));
 
   // Set emf on the already-created voltage source; the framework's generic
   // sub-init loop will initialize it after this hook returns.
