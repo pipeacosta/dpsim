@@ -11,6 +11,7 @@
 #include <dpsim-models/Base/Base_SynchronGenerator.h>
 #include <dpsim-models/CompositePowerComp.h>
 #include <dpsim-models/DP/DP_Ph1_Inductor.h>
+#include <dpsim-models/DP/DP_Ph1_Resistor.h>
 #include <dpsim-models/DP/DP_Ph1_VoltageSource.h>
 #include <dpsim-models/Solver/MNAInterface.h>
 
@@ -37,6 +38,9 @@ protected:
   std::shared_ptr<VoltageSource> mSubVoltageSource;
   /// Inner inductor that represents the generator impedance
   std::shared_ptr<Inductor> mSubInductor;
+  /// Inner series resistor that represents the stator resistance (only
+  /// created for Rs > 0)
+  std::shared_ptr<Resistor> mSubResistor;
   /// Logging
   Matrix mStates;
   /// Flag for usage of attribute of w_ref (otherwise mNomOmega is used)
