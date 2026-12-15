@@ -53,7 +53,10 @@ void distributeBusGeneratorPower(
   for (auto &gen : gens) {
     const Real qMax = **gen->mReactivePowerMax;
     const Real qMin = **gen->mReactivePowerMin;
-    if (!std::isfinite(qMax) || !std::isfinite(qMin)) {
+    // Math::isFinite, not std::isfinite: Release builds use -Ofast, under
+    // which std::isfinite(inf) is folded to true and the infinite default
+    // Q limits would take the proportional branch and yield NaN.
+    if (!Math::isFinite(qMax) || !Math::isFinite(qMin)) {
       finiteLimits = false;
       break;
     }
