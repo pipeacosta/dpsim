@@ -22,6 +22,10 @@ class GenModel(Enum):
     SG_4ORDER_VBR = 4
     SG_5ORDER_VBR = 5
     SG_6BORDER_VBR = 6
+    # Converter-interfaced unit (PV, wind, battery, STATCOM) represented as an
+    # ideal current injection fixed at its power-flow operating point. It has
+    # no machine parameters; see Reader.set_converter_currents_from_powerflow.
+    CURRENT_SOURCE = 7
 
 
 # default multiplier for matpower data
@@ -138,6 +142,12 @@ class Reader:
             mpc_gen_raw = mpc_gen_raw.T
 
         self.mpc_gen_data = pd.DataFrame(mpc_gen_raw, columns=gen_data_header)
+
+        # Row of the generator in the raw mpc.gen matrix. gen_dyn rows follow
+        # the same order, so this pairs each generator with its dynamic data
+        # even when several generators share a bus or rows are filtered out.
+        self.mpc_gen_data["gen_idx"] = np.arange(len(self.mpc_gen_data))
+        self.mpc_gen_count = len(self.mpc_gen_data)
 
         # scipy.io.loadmat loads all matrix entries as double. Convert specific columns back to int
         self.mpc_gen_data["bus"] = self.mpc_gen_data["bus"].astype(int)
@@ -354,7 +364,11 @@ class Reader:
                generation is silently missing, for before/after comparison.
         @param generator_model: explicit generator model to use for dynamic
                                 simulations. Use `GenModel` values or raw integer
-                                values 1, 3, 4, 5, 6.
+                                values 1-6. It replaces the model of every
+                                machine; generators marked as
+                                GenModel.CURRENT_SOURCE (7) in gen_dyn stay
+                                current sources. None uses the gen_dyn model
+                                column.
         """
         self.log_level = log_level
         self.domain = domain
@@ -399,6 +413,9 @@ class Reader:
 
         # initialize number of network injections to 0
         self.inj = 0
+
+        # names of converters mapped as GenModel.CURRENT_SOURCE
+        self.converter_sources = []
 
         for index, bus in self.mpc_bus_data.iterrows():
             # create dpsimpy nodes
@@ -794,29 +811,39 @@ class Reader:
             if bus_type != dpsimpy.PowerflowBusType.PQ:
                 gen.modify_power_flow_bus_type(bus_type)
         else:
-            try:
-                if gen_model is not None and not isinstance(gen_model, GenModel):
-                    gen_model = GenModel(int(gen_model))
+            # Dynamic data of the generator, if the file provides any. A
+            # missing row is only an error when the model has to come from it.
+            gen_dyn_row_idx = None
+            gen_model_data = None
+            if self.mpc_dyn_gen_data is not None:
+                gen_dyn_row_idx = self.get_gen_dyn_row(gen_row, bus_index)
+                if gen_dyn_row_idx is not None:
+                    gen_model_data = self.mpc_dyn_gen_data["model"][gen_dyn_row_idx]
 
-                if gen_model is None:
-                    if self.domain == Domain.DP3PH:
-                        gen_model = GenModel.IDEAL_VOLTAGE_SOURCE
-                    elif self.mpc_dyn_gen_data is not None:
-                        rows = self.mpc_dyn_gen_data.index[
-                            self.mpc_dyn_gen_data["bus"] == int(bus_index)
-                        ].tolist()
-                        if not rows:
-                            raise ValueError(
-                                f"No dynamic-generator data for bus {bus_index}."
-                            )
-                        gen_model = GenModel(
-                            int(self.mpc_dyn_gen_data["model"][rows[0]])
-                        )
-                    else:
+            # An explicit gen_model selects the machine model. Rows marked as
+            # converters in gen_dyn stay converters, since they carry no
+            # machine parameters.
+            is_converter_row = (
+                gen_model_data is not None
+                and int(gen_model_data) == GenModel.CURRENT_SOURCE.value
+            )
+            if (gen_model is None and self.domain != Domain.DP3PH) or is_converter_row:
+                if gen_model_data is None:
+                    if self.mpc_dyn_gen_data is None:
                         raise ValueError(
                             "Dynamic-generator data is required unless an ideal "
                             "voltage source model is selected."
                         )
+                    raise ValueError(f"No dynamic-generator data for bus {bus_index}.")
+
+            try:
+                if gen_model is not None and not isinstance(gen_model, GenModel):
+                    gen_model = GenModel(int(gen_model))
+
+                if gen_model is None and self.domain == Domain.DP3PH:
+                    gen_model = GenModel.IDEAL_VOLTAGE_SOURCE
+                elif gen_model is None or is_converter_row:
+                    gen_model = GenModel(int(gen_model_data))
             except ValueError:
                 raise Exception(
                     "Unrecognized generator model {} in dynamic data for bus {}."
@@ -826,6 +853,10 @@ class Reader:
                         [e.name + ": " + str(e.value) for e in GenModel],
                     )
                 )
+
+            if gen_model == GenModel.CURRENT_SOURCE:
+                self.map_converter_current_source(gen_name, bus_index)
+                return
 
             if gen_model == GenModel.IDEAL_VOLTAGE_SOURCE:
                 if self.domain == Domain.DP3PH:
@@ -875,12 +906,8 @@ class Reader:
                     raise ValueError(
                         f"Dynamic-generator data is required for bus {bus_index}."
                     )
-                gen_rows = self.mpc_dyn_gen_data.index[
-                    self.mpc_dyn_gen_data["bus"] == int(bus_index)
-                ].tolist()
-                if not gen_rows:
+                if gen_dyn_row_idx is None:
                     raise ValueError(f"No dynamic-generator data for bus {bus_index}.")
-                gen_dyn_row_idx = gen_rows[0]
                 gen_baseS = self.mpc_dyn_gen_data["BaseS"][gen_dyn_row_idx] * mw_w
                 H = self.mpc_dyn_gen_data["H"][gen_dyn_row_idx]
                 Ra = self.mpc_dyn_gen_data["Ra"][gen_dyn_row_idx]
@@ -1126,6 +1153,79 @@ class Reader:
         self.dpsimpy_comp_dict[gen_name].append(
             [self.dpsimpy_busses_dict[self.get_node_name(bus_index)]]
         )  # [to bus]
+
+    def get_gen_dyn_row(self, gen_row, bus_index):
+        """Return the gen_dyn row index holding the dynamic data of gen_row.
+
+        gen_dyn normally has one row per mpc.gen row, in the same order; then
+        the generator's position in mpc.gen selects its row, so generators
+        sharing a bus keep their own data. Older files with one row per bus
+        fall back to the first row of the bus. Returns None if the bus has no
+        row.
+        """
+        gen_idx = int(gen_row["gen_idx"])
+        if len(
+            self.mpc_dyn_gen_data
+        ) == self.mpc_gen_count and self.mpc_dyn_gen_data.at[gen_idx, "bus"] == int(
+            bus_index
+        ):
+            return gen_idx
+
+        rows = self.mpc_dyn_gen_data.index[
+            self.mpc_dyn_gen_data["bus"] == int(bus_index)
+        ].tolist()
+        return rows[0] if rows else None
+
+    def map_converter_current_source(self, gen_name, bus_index):
+        """Map a converter-interfaced generator to an ideal current injection.
+
+        The source keeps the name of the PF generator. Its current is set from
+        the PF operating point by set_converter_currents_from_powerflow(),
+        which must be called after system.init_with_powerflow().
+        """
+        if self.domain not in [Domain.DP, Domain.EMT]:
+            raise Exception(
+                "GenModel.CURRENT_SOURCE is supported in DP and EMT only (got {}).".format(
+                    self.domain.name
+                )
+            )
+
+        bus_node = self.dpsimpy_busses_dict[self.get_node_name(bus_index)]
+        source = self.dpsimpy_components.CurrentSource(gen_name, self.log_level)
+        self.dpsimpy_comp_dict[gen_name] = [source]
+        # Same orientation as the current sources of map_energy_consumer, so
+        # the injection sign convention of the PF terminal power applies.
+        if self.domain == Domain.DP:
+            self.dpsimpy_comp_dict[gen_name].append(
+                [bus_node, self.dpsimpy_components.SimNode.gnd]
+            )
+        else:
+            self.dpsimpy_comp_dict[gen_name].append(
+                [self.dpsimpy_components.SimNode.gnd, bus_node]
+            )
+        self.converter_sources.append(gen_name)
+
+    def set_converter_currents_from_powerflow(self, system_pf):
+        """Fix each converter current source at its PF injection.
+
+        A current source reads its terminal power as consumption, S = V
+        conj(I) with I drawn from the bus, so the terminal power of a
+        converter must be its PF generation with the consumer sign. This sets
+        it explicitly from the PF generator; the source then derives its
+        current from it when the simulation initializes.
+        init_with_powerflow() currently hands generator-named components the
+        same value, so the call only pins it down.
+
+        Call after system.init_with_powerflow(system_pf, domain) and before
+        the simulation starts.
+
+        @param system_pf: the solved power-flow SystemTopology
+        @return: number of converter current sources set
+        """
+        for gen_name in self.converter_sources:
+            power = system_pf.component(gen_name).get_apparent_power()
+            self.system.component(gen_name).get_terminal(index=0).set_power(-power)
+        return len(self.converter_sources)
 
     def map_energy_consumer(
         self, index, bus_index, load_name=None, bus_type=dpsimpy.PowerflowBusType.PQ
