@@ -496,39 +496,10 @@ class Reader:
 
             # Slack bus
             elif bus_type == 3:
-                # Keep the PF slack as an ideal reference, but use the selected
-                # synchronous-machine model for dynamic simulations when one is
-                # explicitly requested. This makes model-to-model comparisons
-                # use the same generator type at every generator bus.
-                slack_gen_model = generator_model
-                if slack_gen_model is not None and not isinstance(
-                    slack_gen_model, GenModel
-                ):
-                    slack_gen_model = GenModel(int(slack_gen_model))
-                if self.domain == Domain.PF:
-                    # Use the generator's MATPOWER name in the PF topology so
-                    # dynamic models can inherit its solved P/Q at the slack bus.
-                    self.map_synchronous_machine(
-                        index,
-                        bus_index,
-                        bus_type=dpsimpy.PowerflowBusType.VD,
-                    )
-                elif (
-                    self.domain in [Domain.DP, Domain.DP3PH, Domain.EMT]
-                    and slack_gen_model is not None
-                    and slack_gen_model != GenModel.IDEAL_VOLTAGE_SOURCE
-                ):
-                    self.map_synchronous_machine(
-                        index,
-                        bus_index,
-                        bus_type=dpsimpy.PowerflowBusType.VD,
-                        with_pss=with_pss,
-                        with_tg=with_tg,
-                        with_avr=with_avr,
-                        gen_model=slack_gen_model,
-                    )
-                else:
-                    self.map_network_injection(index, bus_index)
+                # The slack is the reference of the grid (in the hypower networks
+                # the equivalent of the external grid), so it stays an ideal
+                # NetworkInjection in every domain, whatever generator_model is.
+                self.map_network_injection(index, bus_index)
 
                 # check if there is a load connected to slack bus (and create it)
                 self.map_energy_consumer(
